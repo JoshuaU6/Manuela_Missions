@@ -6,10 +6,12 @@ import { z } from "zod";
 import axios from "axios";
 
 export async function registerRoutes(app: Express): Promise<Server> {
-  // Get Paystack public key for frontend
+  // Get Paystack public key and configuration for frontend
   app.get("/api/paystack-key", (req, res) => {
     res.json({ 
-      publicKey: process.env.PAYSTACK_PUBLIC_KEY || ''
+      publicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
+      testMode: process.env.NODE_ENV !== 'production',
+      supportedCurrencies: ['NGN', 'USD', 'EUR', 'GBP', 'GHS', 'ZAR']
     });
   });
 
@@ -61,6 +63,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/donate/initialize", async (req, res) => {
     try {
       const donationData = insertDonationSchema.parse(req.body);
+      const { currency = 'NGN' } = req.body;
       
       // Convert amount to kobo (Paystack expects amount in kobo)
       const amountInKobo = parseFloat(donationData.amount) * 100;
@@ -71,11 +74,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         {
           email: donationData.email,
           amount: amountInKobo,
-          currency: "NGN",
+          currency: currency,
           reference: `MM_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
           metadata: {
             donor_name: donationData.donorName,
             purpose: donationData.purpose || "General Fund",
+            currency: currency,
           },
         },
         {

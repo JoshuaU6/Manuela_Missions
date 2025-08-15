@@ -11,7 +11,7 @@ import { insertDonationSchema, type InsertDonation } from "@shared/schema";
 import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
-import { CreditCard, Phone, BookOpen, Stethoscope, Users } from "lucide-react";
+import { CreditCard, Phone, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 
 // Declare PaystackPop type for TypeScript
@@ -34,16 +34,35 @@ declare global {
   }
 }
 
+// Currency configuration
+const CURRENCIES = {
+  NGN: { name: "Nigerian Naira", symbol: "₦" },
+  USD: { name: "US Dollar", symbol: "$" },
+  EUR: { name: "Euro", symbol: "€" },
+  GBP: { name: "British Pound", symbol: "£" },
+  GHS: { name: "Ghanaian Cedi", symbol: "GH₵" },
+  ZAR: { name: "South African Rand", symbol: "R" },
+};
+
 export default function Donate() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [isPaystackLoaded, setIsPaystackLoaded] = useState(false);
+  const [selectedCurrency, setSelectedCurrency] = useState("NGN");
 
-  // Get Paystack public key
+  // Get Paystack public key and configuration
   const { data: paystackConfig } = useQuery({
     queryKey: ["/api/paystack-key"],
-    queryFn: () => apiRequest("GET", "/api/paystack-key"),
-  });
+    queryFn: async () => {
+      const response = await apiRequest("GET", "/api/paystack-key");
+      // Parse the response body
+      const data = await response.json();
+      console.log('Parsed Paystack config:', data);
+      return data;
+    },
+    retry: 3,
+    staleTime: 300000,
+  }) as { data: { publicKey: string; supportedCurrencies: string[] } };
 
   const form = useForm<InsertDonation>({
     resolver: zodResolver(insertDonationSchema),
@@ -83,50 +102,84 @@ export default function Donate() {
     };
   }, [toast]);
 
-  const paymentInitMutation = useMutation({
-    mutationFn: (data: InsertDonation) => apiRequest("POST", "/api/donate/initialize", data),
-    onSuccess: (response: any) => {
-      if (response.success && window.PaystackPop && paystackConfig?.publicKey && isPaystackLoaded) {
-        // Initialize Paystack payment popup
-        const handler = window.PaystackPop.setup({
-          key: paystackConfig.publicKey,
-          email: form.getValues('email'),
-          amount: parseFloat(form.getValues('amount')) * 100, // Convert to kobo
-          currency: 'NGN',
-          ref: response.reference,
-          metadata: {
-            donor_name: form.getValues('donorName'),
-            purpose: form.getValues('purpose') || 'General Fund',
-          },
-          callback: function(response: any) {
-            // Payment successful, verify on backend
-            verifyPaymentMutation.mutate({ reference: response.reference });
-          },
-          onClose: function() {
-            toast({
-              title: "Payment cancelled",
-              description: "You can try again anytime.",
-              variant: "default",
-            });
-          }
-        });
-        handler.openIframe();
-      } else {
-        toast({
-          title: "Payment system unavailable",
-          description: "Unable to initialize payment. Please try again later.",
-          variant: "destructive",
-        });
-      }
-    },
-    onError: (error: any) => {
+  useEffect(() => {
+    console.log('Paystack Integration Status:', {
+      scriptLoaded: isPaystackLoaded,
+      configPresent: !!paystackConfig,
+      publicKeyPresent: !!paystackConfig?.publicKey,
+      paystackPopAvailable: isPaystackLoaded ? !!window.PaystackPop : false
+    });
+  }, [isPaystackLoaded, paystackConfig]);
+  
+const paymentInitMutation = useMutation({
+  mutationFn: async (data: InsertDonation) => {
+    console.log('Initializing payment with:', {
+      ...data,
+      currency: selectedCurrency,
+    });
+    
+    const response = await apiRequest(
+      "POST", 
+      "/api/donate/initialize", 
+      { ...data, currency: selectedCurrency }
+    );
+    
+    const responseData = await response.json();
+    console.log('Payment init response:', responseData);
+    
+    if (!responseData.success) {
+      throw new Error(responseData.message || 'Payment initialization failed');
+    }
+    
+    return responseData;
+  },
+  onSuccess: (response: any) => {
+    const amount = parseFloat(form.getValues('amount'));
+    const amountInCents = Math.round(amount * 100);
+    
+    try {
+      const handler = window.PaystackPop.setup({
+        key: paystackConfig?.publicKey || '',
+        email: form.getValues('email'),
+        amount: amountInCents,
+        currency: selectedCurrency,
+        ref: response.reference,
+        metadata: {
+          donor_name: form.getValues('donorName'),
+          purpose: form.getValues('purpose') || 'General Fund',
+          currency: selectedCurrency,
+        },
+        callback: function(response: any) {
+          verifyPaymentMutation.mutate({ reference: response.reference });
+        },
+        onClose: function() {
+          toast({
+            title: "Payment cancelled",
+            description: "You can try again anytime.",
+            variant: "default",
+          });
+        }
+      });
+      
+      handler.openIframe();
+    } catch (error) {
+      console.error('Paystack setup error:', error);
       toast({
-        title: "Failed to initialize payment",
-        description: error.message || "Please try again later.",
+        title: "Payment system error",
+        description: "Unable to initialize payment. Please try again.",
         variant: "destructive",
       });
-    },
-  });
+    }
+  },
+  onError: (error: any) => {
+    console.error('Payment init error:', error);
+    toast({
+      title: "Failed to initialize payment",
+      description: error.message || "Please try again later.",
+      variant: "destructive",
+    });
+  },
+});
 
   const verifyPaymentMutation = useMutation({
     mutationFn: (data: { reference: string }) => apiRequest("POST", "/api/donate/verify", data),
@@ -150,7 +203,6 @@ export default function Donate() {
   });
 
   const onSubmit = (data: InsertDonation) => {
-    // Validate required fields
     if (!data.donorName || !data.email || !data.amount) {
       toast({
         title: "Please fill all required fields",
@@ -160,7 +212,6 @@ export default function Donate() {
       return;
     }
 
-    // Validate amount
     const amount = parseFloat(data.amount);
     if (isNaN(amount) || amount <= 0) {
       toast({
@@ -171,7 +222,6 @@ export default function Donate() {
       return;
     }
 
-    // Check if Paystack is ready
     if (!paystackConfig?.publicKey || !isPaystackLoaded || !window.PaystackPop) {
       toast({
         title: "Payment system loading",
@@ -181,7 +231,10 @@ export default function Donate() {
       return;
     }
 
-    // Initialize payment
+    console.log("Submitting donation with data:", data);
+    console.log("Paystack loaded:", isPaystackLoaded);
+    console.log("Paystack public key:", paystackConfig?.publicKey);
+    console.log("Form data before mutation:", data);
     paymentInitMutation.mutate(data);
   };
 
@@ -277,11 +330,11 @@ export default function Donate() {
                 
                 <div className="grid md:grid-cols-2 gap-6">
                   <div>
-                    <Label htmlFor="amount">Donation Amount (₦)</Label>
+                    <Label htmlFor="amount">Donation Amount</Label>
                     <Input 
                       id="amount" 
                       {...form.register("amount")}
-                      placeholder="Enter amount in Naira"
+                      placeholder={`Enter amount in ${CURRENCIES[selectedCurrency as keyof typeof CURRENCIES]?.symbol || '₦'}`}
                       className="mt-2"
                       data-testid="input-amount"
                     />
@@ -290,19 +343,39 @@ export default function Donate() {
                     )}
                   </div>
                   <div>
-                    <Label htmlFor="purpose">Donation Purpose</Label>
-                    <Select onValueChange={(value) => form.setValue("purpose", value)} data-testid="select-purpose">
+                    <Label htmlFor="currency">Currency</Label>
+                    <Select 
+                      value={selectedCurrency} 
+                      onValueChange={setSelectedCurrency}
+                      data-testid="select-currency"
+                    >
                       <SelectTrigger className="mt-2">
-                        <SelectValue placeholder="Select program to support" />
+                        <SelectValue placeholder="Select currency" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="education">Education Program</SelectItem>
-                        <SelectItem value="health">Health Program</SelectItem>
-                        <SelectItem value="empowerment">Empowerment Program</SelectItem>
-                        <SelectItem value="general">General Fund</SelectItem>
+                        {Object.entries(CURRENCIES).map(([code, currency]) => (
+                          <SelectItem key={code} value={code}>
+                            {currency.symbol} {code} - {currency.name}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
+                </div>
+                
+                <div>
+                  <Label htmlFor="purpose">Donation Purpose</Label>
+                  <Select onValueChange={(value) => form.setValue("purpose", value)} data-testid="select-purpose">
+                    <SelectTrigger className="mt-2">
+                      <SelectValue placeholder="Select program to support" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="education">Education Program</SelectItem>
+                      <SelectItem value="health">Health Program</SelectItem>
+                      <SelectItem value="empowerment">Empowerment Program</SelectItem>
+                      <SelectItem value="general">General Fund</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
                 
                 <div>
@@ -317,22 +390,16 @@ export default function Donate() {
                 </div>
                 
                 <div className="flex flex-col sm:flex-row gap-4 pt-6">
+                
                   <Button 
                     type="submit" 
                     className="flex-1 bg-urgent hover:bg-urgent-600 text-white"
-                    disabled={
-                      paymentInitMutation.isPending || 
-                      verifyPaymentMutation.isPending || 
-                      !paystackConfig?.publicKey || 
-                      !isPaystackLoaded
-                    }
+                    disabled={paymentInitMutation.isPending || verifyPaymentMutation.isPending}
                     data-testid="button-donate-online"
                   >
                     <CreditCard className="mr-2 h-4 w-4" />
-                    {paymentInitMutation.isPending ? "Initializing Payment..." : 
-                     verifyPaymentMutation.isPending ? "Verifying Payment..." : 
-                     !paystackConfig?.publicKey || !isPaystackLoaded ? "Loading Payment System..." :
-                     "Donate with Paystack"}
+                    {paymentInitMutation.isPending ? "Processing..." : 
+                    `Donate ${CURRENCIES[selectedCurrency as keyof typeof CURRENCIES]?.symbol || '₦'}`}
                   </Button>
                   <Button 
                     type="button" 
