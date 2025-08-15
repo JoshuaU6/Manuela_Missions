@@ -14,6 +14,7 @@ export interface IStorage {
   createDonation(donation: InsertDonation): Promise<Donation>;
   getDonations(): Promise<Donation[]>;
   updateDonationStatus(id: string, status: string, paymentRef?: string): Promise<Donation | undefined>;
+  updateDonationStatusByPaymentRef(paymentRef: string, status: string): Promise<Donation | undefined>;
 }
 
 export class MemStorage implements IStorage {
@@ -33,6 +34,8 @@ export class MemStorage implements IStorage {
       ...insertContact,
       id,
       createdAt: new Date(),
+      phone: insertContact.phone || null,
+      interest: insertContact.interest || null,
     };
     this.contacts.set(id, contact);
     return contact;
@@ -50,6 +53,9 @@ export class MemStorage implements IStorage {
       ...insertVolunteer,
       id,
       createdAt: new Date(),
+      skills: insertVolunteer.skills || null,
+      availability: insertVolunteer.availability || null,
+      experience: insertVolunteer.experience || null,
     };
     this.volunteers.set(id, volunteer);
     return volunteer;
@@ -68,6 +74,8 @@ export class MemStorage implements IStorage {
       id,
       status: "pending",
       createdAt: new Date(),
+      purpose: insertDonation.purpose || null,
+      paymentRef: insertDonation.paymentRef || null,
     };
     this.donations.set(id, donation);
     return donation;
@@ -90,6 +98,20 @@ export class MemStorage implements IStorage {
     };
     this.donations.set(id, updatedDonation);
     return updatedDonation;
+  }
+
+  async updateDonationStatusByPaymentRef(paymentRef: string, status: string): Promise<Donation | undefined> {
+    for (const donation of this.donations.values()) {
+      if (donation.paymentRef === paymentRef) {
+        const updatedDonation: Donation = {
+          ...donation,
+          status,
+        };
+        this.donations.set(donation.id, updatedDonation);
+        return updatedDonation;
+      }
+    }
+    return undefined;
   }
 }
 

@@ -3,8 +3,16 @@ import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { insertContactSchema, insertVolunteerSchema, insertDonationSchema } from "@shared/schema";
 import { z } from "zod";
+import axios from "axios";
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  // Get Paystack public key for frontend
+  app.get("/api/paystack-key", (req, res) => {
+    res.json({ 
+      publicKey: process.env.PAYSTACK_PUBLIC_KEY || ''
+    });
+  });
+
   // Contact form submission
   app.post("/api/contact", async (req, res) => {
     try {
@@ -49,7 +57,123 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Donation submission
+  // Initialize Paystack payment
+  app.post("/api/donate/initialize", async (req, res) => {
+    try {
+      const donationData = insertDonationSchema.parse(req.body);
+      
+      // Convert amount to kobo (Paystack expects amount in kobo)
+      const amountInKobo = parseFloat(donationData.amount) * 100;
+      
+      // Initialize payment with Paystack
+      const paystackResponse = await axios.post(
+        "https://api.paystack.co/transaction/initialize",
+        {
+          email: donationData.email,
+          amount: amountInKobo,
+          currency: "NGN",
+          reference: `MM_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+          metadata: {
+            donor_name: donationData.donorName,
+            purpose: donationData.purpose || "General Fund",
+          },
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+            "Content-Type": "application/json",
+          },
+        }
+      );
+
+      if (paystackResponse.data.status) {
+        // Create donation record with pending status
+        const donation = await storage.createDonation({
+          ...donationData,
+          paymentRef: paystackResponse.data.data.reference,
+        });
+
+        res.json({
+          success: true,
+          authorization_url: paystackResponse.data.data.authorization_url,
+          access_code: paystackResponse.data.data.access_code,
+          reference: paystackResponse.data.data.reference,
+          donation,
+        });
+      } else {
+        res.status(400).json({
+          success: false,
+          message: "Failed to initialize payment",
+        });
+      }
+    } catch (error: any) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({ 
+          success: false, 
+          message: "Invalid donation data", 
+          errors: error.errors 
+        });
+      } else {
+        console.error("Payment initialization error:", error);
+        res.status(500).json({ 
+          success: false, 
+          message: error.response?.data?.message || "Failed to initialize payment" 
+        });
+      }
+    }
+  });
+
+  // Verify Paystack payment
+  app.post("/api/donate/verify", async (req, res) => {
+    try {
+      const { reference } = req.body;
+      
+      if (!reference) {
+        return res.status(400).json({
+          success: false,
+          message: "Payment reference is required",
+        });
+      }
+
+      // Verify payment with Paystack
+      const paystackResponse = await axios.get(
+        `https://api.paystack.co/transaction/verify/${reference}`,
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+          },
+        }
+      );
+
+      if (paystackResponse.data.status && paystackResponse.data.data.status === "success") {
+        // Update donation status to successful
+        const donation = await storage.updateDonationStatusByPaymentRef(
+          reference,
+          "successful"
+        );
+
+        res.json({
+          success: true,
+          message: "Payment verified successfully",
+          donation,
+          transaction: paystackResponse.data.data,
+        });
+      } else {
+        res.status(400).json({
+          success: false,
+          message: "Payment verification failed",
+        });
+      }
+    } catch (error: any) {
+      console.error("Payment verification error:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to verify payment",
+      });
+    }
+  });
+
+  // Legacy donation endpoint (kept for backward compatibility)
   app.post("/api/donate", async (req, res) => {
     try {
       const donationData = insertDonationSchema.parse(req.body);

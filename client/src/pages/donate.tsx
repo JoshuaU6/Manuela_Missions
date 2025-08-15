@@ -8,14 +8,42 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { insertDonationSchema, type InsertDonation } from "@shared/schema";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { CreditCard, Phone, BookOpen, Stethoscope, Users } from "lucide-react";
+import { useEffect, useState } from "react";
+
+// Declare PaystackPop type for TypeScript
+declare global {
+  interface Window {
+    PaystackPop: {
+      setup: (config: {
+        key: string;
+        email: string;
+        amount: number;
+        currency: string;
+        ref: string;
+        metadata: Record<string, any>;
+        callback: (response: any) => void;
+        onClose: () => void;
+      }) => {
+        openIframe: () => void;
+      };
+    };
+  }
+}
 
 export default function Donate() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const [isPaystackLoaded, setIsPaystackLoaded] = useState(false);
+
+  // Get Paystack public key
+  const { data: paystackConfig } = useQuery({
+    queryKey: ["/api/paystack-key"],
+    queryFn: () => apiRequest("GET", "/api/paystack-key"),
+  });
 
   const form = useForm<InsertDonation>({
     resolver: zodResolver(insertDonationSchema),
@@ -28,27 +56,133 @@ export default function Donate() {
     },
   });
 
-  const donationMutation = useMutation({
-    mutationFn: (data: InsertDonation) => apiRequest("POST", "/api/donate", data),
-    onSuccess: () => {
+  // Load Paystack script
+  useEffect(() => {
+    if (document.querySelector('script[src="https://js.paystack.co/v1/inline.js"]')) {
+      setIsPaystackLoaded(true);
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://js.paystack.co/v1/inline.js';
+    script.async = true;
+    script.onload = () => setIsPaystackLoaded(true);
+    script.onerror = () => {
       toast({
-        title: "Thank you for your donation!",
-        description: "Your generous contribution will make a real difference in our community.",
+        title: "Payment system unavailable",
+        description: "Unable to load payment system. Please try again later.",
+        variant: "destructive",
       });
-      form.reset();
-      queryClient.invalidateQueries({ queryKey: ["/api/donations"] });
+    };
+    document.body.appendChild(script);
+    
+    return () => {
+      if (document.body.contains(script)) {
+        document.body.removeChild(script);
+      }
+    };
+  }, [toast]);
+
+  const paymentInitMutation = useMutation({
+    mutationFn: (data: InsertDonation) => apiRequest("POST", "/api/donate/initialize", data),
+    onSuccess: (response: any) => {
+      if (response.success && window.PaystackPop && paystackConfig?.publicKey && isPaystackLoaded) {
+        // Initialize Paystack payment popup
+        const handler = window.PaystackPop.setup({
+          key: paystackConfig.publicKey,
+          email: form.getValues('email'),
+          amount: parseFloat(form.getValues('amount')) * 100, // Convert to kobo
+          currency: 'NGN',
+          ref: response.reference,
+          metadata: {
+            donor_name: form.getValues('donorName'),
+            purpose: form.getValues('purpose') || 'General Fund',
+          },
+          callback: function(response: any) {
+            // Payment successful, verify on backend
+            verifyPaymentMutation.mutate({ reference: response.reference });
+          },
+          onClose: function() {
+            toast({
+              title: "Payment cancelled",
+              description: "You can try again anytime.",
+              variant: "default",
+            });
+          }
+        });
+        handler.openIframe();
+      } else {
+        toast({
+          title: "Payment system unavailable",
+          description: "Unable to initialize payment. Please try again later.",
+          variant: "destructive",
+        });
+      }
     },
     onError: (error: any) => {
       toast({
-        title: "Failed to process donation",
+        title: "Failed to initialize payment",
         description: error.message || "Please try again later.",
         variant: "destructive",
       });
     },
   });
 
+  const verifyPaymentMutation = useMutation({
+    mutationFn: (data: { reference: string }) => apiRequest("POST", "/api/donate/verify", data),
+    onSuccess: (response: any) => {
+      if (response.success) {
+        toast({
+          title: "Payment successful!",
+          description: "Thank you for your generous donation. You will receive a receipt via email.",
+        });
+        form.reset();
+        queryClient.invalidateQueries({ queryKey: ["/api/donations"] });
+      }
+    },
+    onError: (error: any) => {
+      toast({
+        title: "Payment verification failed",
+        description: error.message || "Please contact us if you were charged.",
+        variant: "destructive",
+      });
+    },
+  });
+
   const onSubmit = (data: InsertDonation) => {
-    donationMutation.mutate(data);
+    // Validate required fields
+    if (!data.donorName || !data.email || !data.amount) {
+      toast({
+        title: "Please fill all required fields",
+        description: "Name, email, and amount are required to process your donation.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // Validate amount
+    const amount = parseFloat(data.amount);
+    if (isNaN(amount) || amount <= 0) {
+      toast({
+        title: "Invalid amount",
+        description: "Please enter a valid donation amount.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // Check if Paystack is ready
+    if (!paystackConfig?.publicKey || !isPaystackLoaded || !window.PaystackPop) {
+      toast({
+        title: "Payment system loading",
+        description: "Please wait a moment for the payment system to load, then try again.",
+        variant: "default",
+      });
+      return;
+    }
+
+    // Initialize payment
+    paymentInitMutation.mutate(data);
   };
 
   return (
@@ -186,11 +320,19 @@ export default function Donate() {
                   <Button 
                     type="submit" 
                     className="flex-1 bg-urgent hover:bg-urgent-600 text-white"
-                    disabled={donationMutation.isPending}
+                    disabled={
+                      paymentInitMutation.isPending || 
+                      verifyPaymentMutation.isPending || 
+                      !paystackConfig?.publicKey || 
+                      !isPaystackLoaded
+                    }
                     data-testid="button-donate-online"
                   >
                     <CreditCard className="mr-2 h-4 w-4" />
-                    {donationMutation.isPending ? "Processing..." : "Donate Online"}
+                    {paymentInitMutation.isPending ? "Initializing Payment..." : 
+                     verifyPaymentMutation.isPending ? "Verifying Payment..." : 
+                     !paystackConfig?.publicKey || !isPaystackLoaded ? "Loading Payment System..." :
+                     "Donate with Paystack"}
                   </Button>
                   <Button 
                     type="button" 
